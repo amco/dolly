@@ -8,7 +8,7 @@ require 'dolly/curl/stale_connection'
 module Dolly
   module Curl
     # Reconciles ambiguous CouchDB writes after stale keep-alive failures.
-    # Depends on a transport that responds to +perform+ and +discard_handle+.
+    # Depends on a transport that responds to +perform+.
     class WriteReconciler
       include ResponseFormatter
 
@@ -41,7 +41,6 @@ module Dolly
         doc_id, intended = put_target(uri, data, error)
         resolve_put(uri, data, doc_id, intended, error, &block)
       rescue *StaleConnection::ERRORS => retry_error
-        transport.discard_handle
         raise_ambiguous(:put, uri, retry_error)
       end
 
@@ -91,7 +90,6 @@ module Dolly
 
         resolve_delete(uri, data, doc_id, expected_rev, error, &block)
       rescue *StaleConnection::ERRORS => retry_error
-        transport.discard_handle
         raise_ambiguous(:delete, uri, retry_error)
       end
 
@@ -113,7 +111,6 @@ module Dolly
 
         classify_and_retry_bulk(uri, docs, ids, error, &block)
       rescue *StaleConnection::ERRORS => retry_error
-        transport.discard_handle
         raise_ambiguous(:post, uri, retry_error)
       end
 

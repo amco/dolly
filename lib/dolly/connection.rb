@@ -86,7 +86,7 @@ module Dolly
         headers.each { |k, v| curl.headers[k] = v } unless !headers || headers.empty?
       end
 
-      return conn unless conn.is_a?(::Curl::Easy)
+      return conn unless conn.is_a?(Dolly::Curl::Response)
 
       response_format(conn, method)
     end

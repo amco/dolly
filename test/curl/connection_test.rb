@@ -3,8 +3,9 @@
 require 'test_helper'
 
 class Dolly::Curl::ConnectionTest < Test::Unit::TestCase
+  DOC_URI = URI('http://localhost:5984/test/doc')
+
   setup do
-    clear_thread_local_curl!
     @reader = Object.new
     def @reader.fetch_document(*)
       nil
@@ -14,94 +15,71 @@ class Dolly::Curl::ConnectionTest < Test::Unit::TestCase
       {}
     end
 
-    @curl = Dolly::Curl::Connection.new(db_name: 'test', reader: @reader)
+    @pool = Dolly::Curl::HandlePool.new(size: 2, timeout: 0.2)
+    @curl = Dolly::Curl::Connection.new(db_name: 'test', reader: @reader, pool: @pool)
   end
 
   teardown do
-    clear_thread_local_curl!
+    @pool.close_idle
   end
 
-  test 'reuses the same curl handle on a thread' do
-    first = @curl.thread_local_handle
-    second = @curl.thread_local_handle
+  test 'perform returns a response snapshot and checks the handle back in' do
+    stub_request(:get, DOC_URI.to_s).to_return(status: 200, body: '{"ok":true}')
 
-    assert_same first, second
+    response = @curl.perform(:get, DOC_URI)
+
+    assert_instance_of Dolly::Curl::Response, response
+    assert_equal 200, response.status.to_i
+    assert_equal '{"ok":true}', response.body_str
+    assert_equal({ size: 2, created: 1, idle: 1, in_use: 0, waiting: 0 }, @pool.stats)
   end
 
-  test 'uses separate curl handles per thread' do
-    handles = Queue.new
+  test 'sequential requests reuse the same pooled handle' do
+    stub_request(:get, DOC_URI.to_s).to_return(status: 200, body: '{}')
+    handles = []
+    @curl.stubs(:dispatch_http).with { |handle, *_| handles << handle }
 
-    threads = 2.times.map do
-      Thread.new do
-        curl = Dolly::Curl::Connection.new(db_name: 'test', reader: stub_everything('reader'))
-        handles << curl.thread_local_handle
-      end
-    end
-    threads.each(&:join)
+    3.times { @curl.perform(:get, DOC_URI) }
 
-    collected = []
-    collected << handles.pop until handles.empty?
-
-    assert_equal 2, collected.map(&:object_id).uniq.size
+    assert_equal 1, handles.map(&:object_id).uniq.size
+    assert_equal 1, @pool.stats[:created]
   end
 
-  test 'discard_handle removes and closes the handle' do
-    curl_easy = @curl.thread_local_handle
-    curl_easy.expects(:close).once
+  test 'perform discards the handle when the request fails' do
+    handle = Curl::Easy.new
+    @pool.stubs(:checkout).returns(handle)
+    @pool.expects(:discard).with(handle).once
+    @pool.expects(:checkin).never
+    @curl.stubs(:dispatch_http).raises(Curl::Err::GotNothingError)
 
-    @curl.discard_handle
-
-    assert_equal 0, Dolly::Curl::Connection.handle_count
+    assert_raises(Curl::Err::GotNothingError) { @curl.perform(:get, DOC_URI) }
   end
 
-  test 'discard_handle also closes the implicit curl multi' do
-    curl_easy = @curl.thread_local_handle
-    multi = Curl::Multi.new
-    curl_easy.stubs(:multi).returns(multi)
-    multi.expects(:close).once
+  test 'perform frees the pool slot after a failure' do
+    @curl.stubs(:dispatch_http).raises(Curl::Err::RecvError)
 
-    @curl.discard_handle
+    3.times { assert_raises(Curl::Err::RecvError) { @curl.perform(:get, DOC_URI) } }
+
+    assert_equal({ size: 2, created: 0, idle: 0, in_use: 0, waiting: 0 }, @pool.stats)
   end
 
   test 'prepare_handle keeps the implicit multi across reset' do
-    curl_easy = @curl.thread_local_handle
+    curl_easy = Curl::Easy.new
     multi = Curl::Multi.new
     curl_easy.multi = multi
 
-    prepared = @curl.send(:prepare_handle, URI('http://localhost:5984/test/doc'))
+    prepared = @curl.send(:prepare_handle, curl_easy, DOC_URI)
 
     assert_same curl_easy, prepared
     assert_same multi, prepared.multi
   end
 
-  test 'fibers on the same thread share the thread handle' do
-    outer = @curl.thread_local_handle
-    inner = Fiber.new { @curl.thread_local_handle }.resume
+  test 'connections share the process-wide pool by default' do
+    a = Dolly::Curl::Connection.new(db_name: 'a', reader: @reader)
+    b = Dolly::Curl::Connection.new(db_name: 'b', reader: @reader)
 
-    assert_same outer, inner
-    assert_equal 1, Dolly::Curl::Connection.handle_count
-  end
-
-  test 'handles owned by dead threads are closed when a new handle is created' do
-    dead_handle = Thread.new { @curl.thread_local_handle }.value
-    multi = Curl::Multi.new
-    dead_handle.stubs(:multi).returns(multi)
-    dead_handle.expects(:close).once
-    multi.expects(:close).once
-
-    live_handle = @curl.thread_local_handle
-
-    refute_same dead_handle, live_handle
-    assert_equal 1, Dolly::Curl::Connection.handle_count
-  end
-
-  test 'close_all_handles empties the registry' do
-    @curl.thread_local_handle
-    Thread.new { @curl.thread_local_handle }.join
-
-    Dolly::Curl::Connection.close_all_handles
-
-    assert_equal 0, Dolly::Curl::Connection.handle_count
+    assert_same Dolly::Curl::Connection.pool, a.pool
+    assert_same a.pool, b.pool
   end
 
   test 'retries once after a stale connection error on get' do
@@ -110,19 +88,17 @@ class Dolly::Curl::ConnectionTest < Test::Unit::TestCase
     @curl.stubs(:perform)
       .raises(Curl::Err::GotNothingError)
       .then.returns(response)
-    @curl.expects(:discard_handle).once
 
-    result = @curl.request(:get, URI('http://localhost:5984/test/doc'), {})
+    result = @curl.request(:get, DOC_URI, {})
 
     assert_equal response, result
   end
 
   test 'raises after stale connection retries are exhausted on get' do
-    @curl.stubs(:perform).raises(Curl::Err::RecvError)
-    @curl.expects(:discard_handle).twice
+    @curl.expects(:perform).twice.raises(Curl::Err::RecvError)
 
     assert_raises(Curl::Err::RecvError) do
-      @curl.request(:get, URI('http://localhost:5984/test/doc'), {})
+      @curl.request(:get, DOC_URI, {})
     end
   end
 
@@ -132,7 +108,6 @@ class Dolly::Curl::ConnectionTest < Test::Unit::TestCase
     @curl.stubs(:perform)
       .raises(Curl::Err::SendError)
       .then.returns(response)
-    @curl.expects(:discard_handle).once
 
     result = @curl.request(
       :post,
@@ -149,7 +124,6 @@ class Dolly::Curl::ConnectionTest < Test::Unit::TestCase
     @curl.stubs(:perform)
       .raises(Curl::Err::PartialFileError)
       .then.returns(response)
-    @curl.expects(:discard_handle).once
 
     result = @curl.request(
       :post,
@@ -160,40 +134,21 @@ class Dolly::Curl::ConnectionTest < Test::Unit::TestCase
     assert_equal response, result
   end
 
-  test 'stale connection retry creates a fresh curl handle' do
-    first_handle = @curl.thread_local_handle
-    attempts = 0
-
-    @curl.stubs(:perform).with do |*_args|
-      attempts += 1
-      raise Curl::Err::GotNothingError if attempts == 1
+  test 'stale connection retry runs on a fresh curl handle' do
+    stub_request(:get, DOC_URI.to_s).to_return(status: 200, body: '{"ok":true}')
+    handles = []
+    @curl.stubs(:dispatch_http).with do |handle, *_|
+      handles << handle
+      raise Curl::Err::GotNothingError if handles.size == 1
 
       true
-    end.returns(build_curl_response(status: 200, body: '{"ok":true}'))
+    end
 
-    @curl.request(:get, URI('http://localhost:5984/test/doc'), {})
-    second_handle = @curl.thread_local_handle
+    @curl.request(:get, DOC_URI, {})
 
-    assert_equal 2, attempts
-    refute_same first_handle, second_handle
-  end
-
-  test 'discard_handle is safe when no handle exists' do
-    assert_nil @curl.discard_handle
-  end
-
-  test 'discard_handle ignores errors while closing handle' do
-    curl_easy = @curl.thread_local_handle
-    curl_easy.stubs(:close).raises(StandardError, 'broken handle')
-
-    assert_nil @curl.discard_handle
-    assert_equal 0, Dolly::Curl::Connection.handle_count
-  end
-
-  test 'shared curl connection instances reuse one handle per thread' do
-    other = Dolly::Curl::Connection.new(db_name: 'test', reader: stub_everything('reader'))
-
-    assert_same @curl.thread_local_handle, other.thread_local_handle
+    assert_equal 2, handles.size
+    refute_same handles[0], handles[1]
+    assert_equal 1, @pool.stats[:created]
   end
 
   test 'perform raises for unsupported http methods' do
@@ -252,7 +207,6 @@ class Dolly::Curl::ConnectionTest < Test::Unit::TestCase
       true
     end.raises(Curl::Err::RecvError)
     @reader.stubs(:fetch_document).returns(nil)
-    @curl.expects(:discard_handle).at_least_once
 
     error = assert_raises(Dolly::AmbiguousWriteError) do
       @curl.request(:put, put_uri, { _id: 'doc/1', _rev: '1-abc', foo: 'bar' })
@@ -485,9 +439,5 @@ class Dolly::Curl::ConnectionTest < Test::Unit::TestCase
 
   def build_curl_response(status:, body:, headers: '')
     stub(status: status.to_s, body_str: body, header_str: headers)
-  end
-
-  def clear_thread_local_curl!
-    Dolly::Curl::Connection.close_all_handles
   end
 end

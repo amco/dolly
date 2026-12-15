@@ -3,21 +3,22 @@
 require 'curb'
 require 'cgi'
 require 'dolly/curl/stale_connection'
+require 'dolly/curl/handle_pool'
+require 'dolly/curl/response'
 require 'dolly/curl/write_reconciler'
 
 module Dolly
   module Curl
-    # Per-thread Curb transport with stale-connection handling.
+    # Pooled Curb transport with stale-connection handling.
     #
-    # Reuses one ::Curl::Easy handle per thread, retries safe reads once, and
-    # delegates ambiguous writes to WriteReconciler.
+    # Each request checks a ::Curl::Easy handle out of a bounded, process-wide
+    # HandlePool for a single HTTP exchange, snapshots the result into a
+    # Response, and checks the handle back in. Handles that fail are closed
+    # instead of being returned. Safe reads are retried once and ambiguous
+    # writes are delegated to WriteReconciler.
     #
-    # Handles are kept in a process-wide registry keyed by Thread (not by
-    # fiber), so fibers on the same thread share the thread's handle. Handles
-    # owned by threads that have died are closed the next time a handle is
-    # created, instead of waiting for GC to release their sockets.
-    #
-    # Assumes one in-flight request per thread (not safe under fiber-based servers).
+    # Pool size and wait timeout come from DOLLY_POOL_SIZE / DOLLY_POOL_TIMEOUT,
+    # or from Dolly::Curl::Connection.configure_pool(size:, timeout:).
     #
     # +reader+ must respond to:
     # - fetch_document(doc_id) -> Hash or nil
@@ -26,84 +27,52 @@ module Dolly
       MAX_STALE_RETRIES = 1
       READ_ONLY_POST_SUFFIXES = %w[/_find /_all_docs].freeze
 
-      @handles = {}
-      @handles_mutex = Mutex.new
+      @pool_mutex = Mutex.new
 
       class << self
-        def handle_for(thread)
-          stale = []
-
-          handle = @handles_mutex.synchronize do
-            current = @handles[thread]
-            next current if current.instance_of?(::Curl::Easy)
-
-            stale << current if current
-            stale.concat(remove_dead_threads)
-            @handles[thread] = ::Curl::Easy.new
-          end
-
-          stale.each { |old| close_handle(old) }
-          handle
+        def pool
+          @pool || @pool_mutex.synchronize { @pool ||= build_default_pool }
         end
 
-        def discard(thread)
-          handle = @handles_mutex.synchronize { @handles.delete(thread) }
-          close_handle(handle)
-          nil
+        # Replaces the shared pool. Idle handles of the old pool are closed;
+        # handles in use are closed when their request finishes.
+        def configure_pool(size: HandlePool::DEFAULT_SIZE, timeout: HandlePool::DEFAULT_TIMEOUT)
+          new_pool = HandlePool.new(size: size, timeout: timeout)
+          old_pool = @pool_mutex.synchronize do
+            previous = @pool
+            @pool = new_pool
+            previous
+          end
+          old_pool&.close_idle
+          new_pool
         end
 
-        def close_all_handles
-          handles = @handles_mutex.synchronize do
-            values = @handles.values
-            @handles.clear
-            values
-          end
-          handles.each { |handle| close_handle(handle) }
-          nil
-        end
-
-        def handle_count
-          @handles_mutex.synchronize { @handles.size }
-        end
-
-        def close_handle(handle)
-          return unless handle
-
-          multi = handle.multi if handle.respond_to?(:multi)
-          begin
-            handle.close
-          rescue StandardError
-            nil
-          end
-          begin
-            multi&.close
-          rescue StandardError
-            nil
-          end
-          nil
+        def pool_stats
+          pool.stats
         end
 
         private
 
-        def remove_dead_threads
-          dead = @handles.keys.reject(&:alive?)
-          dead.map { |thread| @handles.delete(thread) }.compact
+        def build_default_pool
+          HandlePool.new(
+            size: ENV.fetch('DOLLY_POOL_SIZE', HandlePool::DEFAULT_SIZE),
+            timeout: ENV.fetch('DOLLY_POOL_TIMEOUT', HandlePool::DEFAULT_TIMEOUT)
+          )
         end
       end
 
       attr_reader :db_name, :reader
 
-      def initialize(db_name:, reader:, reconciler: nil)
+      def initialize(db_name:, reader:, reconciler: nil, pool: nil)
         @db_name = db_name
         @reader = reader
         @reconciler = reconciler
+        @pool = pool
       end
 
       def request(method, uri, data = nil, retries = 0, &block)
         perform(method, uri, data, &block)
       rescue *StaleConnection::ERRORS => error
-        discard_handle
-
         if safe_to_retry?(method, uri)
           raise error if retries >= MAX_STALE_RETRIES
 
@@ -113,18 +82,29 @@ module Dolly
         reconciler.reconcile(method, uri, data, error, &block)
       end
 
+      # Runs one HTTP exchange on a pooled handle and returns a Response.
+      # The handle is reused only if the exchange completed; on any error
+      # (including Thread#kill) it is closed so a broken connection never
+      # goes back to the pool.
       def perform(method, uri, data = nil, &block)
-        handle = prepare_handle(uri, &block)
-        dispatch_http(handle, method, data)
-        handle
+        current_pool = pool
+        handle = current_pool.checkout
+        completed = false
+
+        begin
+          prepare_handle(handle, uri, &block)
+          dispatch_http(handle, method, data)
+          response = Response.from(handle)
+          completed = true
+        ensure
+          completed ? current_pool.checkin(handle) : current_pool.discard(handle)
+        end
+
+        response
       end
 
-      def discard_handle
-        Connection.discard(Thread.current)
-      end
-
-      def thread_local_handle
-        Connection.handle_for(Thread.current)
+      def pool
+        @pool || Connection.pool
       end
 
       private
@@ -137,8 +117,7 @@ module Dolly
         )
       end
 
-      def prepare_handle(uri)
-        handle = thread_local_handle
+      def prepare_handle(handle, uri)
         multi = handle.multi
         handle.reset
         handle.multi = multi if multi

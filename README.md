@@ -42,16 +42,31 @@ The public `Dolly::Connection` API (`get`, `post`, `put`, `delete`, `request`, `
 
 Dolly uses [Curb](https://github.com/taf2/curb) under the hood. Newer Curb releases keep HTTP connections alive, which previously leaked one TCP socket per Dolly request and could exhaust CouchDB's accept backlog during bursts (Sidekiq jobs, seeds, Passenger workers).
 
-Dolly now reuses **one `Curl::Easy` handle per thread** via internal `Dolly::Curl`
-collaborators (`Connection` for transport/retries, `WriteReconciler` for ambiguous writes):
+Dolly keeps a **bounded, process-wide pool of `Curl::Easy` handles** via internal `Dolly::Curl`
+collaborators (`HandlePool` for handles, `Connection` for transport/retries, `WriteReconciler` for ambiguous writes):
 
-- Persistent keep-alive to CouchDB without opening a new socket on every call
-- Safe for typical **Passenger** (one request per thread/process) and **Sidekiq** (one job per thread) deployments
-- Not safe under fiber-based servers that interleave multiple Dolly requests on a single thread
+- Each request checks a handle out for a single HTTP exchange and returns it afterwards, so keep-alive connections are reused across requests and threads
+- The pool size caps the sockets (and libcurl DNS resolver threads) a process opens, no matter how many threads call Dolly
+- When every handle is busy, callers wait up to the pool timeout, then get `Dolly::PoolTimeoutError`
+- Handles that fail are closed instead of returned; after a `fork` the child starts with an empty pool and never touches the parent's sockets
+
+Configure the pool with environment variables:
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `DOLLY_POOL_SIZE` | `10` | Maximum `Curl::Easy` handles (and CouchDB sockets) per process |
+| `DOLLY_POOL_TIMEOUT` | `5` | Seconds to wait for a free handle before raising `Dolly::PoolTimeoutError` |
+
+or in code, e.g. in an initializer:
+
+```ruby
+Dolly::Curl::Connection.configure_pool(size: 20, timeout: 2)
+Dolly::Curl::Connection.pool_stats # => { size: 20, created: 3, idle: 3, in_use: 0 }
+```
 
 ### Stale keep-alive handling
 
-If CouchDB closes an idle keep-alive socket, Curb may raise a transport error (`GotNothingError`, `RecvError`, `SendError`, `PartialFileError`). Dolly always discards the dead handle, then:
+If CouchDB closes an idle keep-alive socket, Curb may raise a transport error (`GotNothingError`, `RecvError`, `SendError`, `PartialFileError`). Dolly always closes the dead handle, then:
 
 | Request | Behavior |
 |---------|----------|
