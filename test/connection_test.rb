@@ -135,11 +135,6 @@ class ConnectionTest < Test::Unit::TestCase
   end
 
   def clear_thread_local_curl!
-    store = Thread.current[Dolly::Curl::Connection::THREAD_STORE_KEY]
-    return unless store
-
-    store.each_value { |handle| handle.close rescue nil }
-    store.clear
-    Thread.current[Dolly::Curl::Connection::THREAD_STORE_KEY] = nil
+    Dolly::Curl::Connection.close_all_handles
   end
 end

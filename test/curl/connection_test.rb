@@ -35,12 +35,6 @@ class Dolly::Curl::ConnectionTest < Test::Unit::TestCase
       Thread.new do
         curl = Dolly::Curl::Connection.new(db_name: 'test', reader: stub_everything('reader'))
         handles << curl.thread_local_handle
-      ensure
-        store = Thread.current[Dolly::Curl::Connection::THREAD_STORE_KEY]
-        next unless store
-
-        store.each_value { |handle| handle.close rescue nil }
-        Thread.current[Dolly::Curl::Connection::THREAD_STORE_KEY] = nil
       end
     end
     threads.each(&:join)
@@ -57,8 +51,57 @@ class Dolly::Curl::ConnectionTest < Test::Unit::TestCase
 
     @curl.discard_handle
 
-    store = Thread.current[Dolly::Curl::Connection::THREAD_STORE_KEY]
-    assert_nil store[Dolly::Curl::Connection]
+    assert_equal 0, Dolly::Curl::Connection.handle_count
+  end
+
+  test 'discard_handle also closes the implicit curl multi' do
+    curl_easy = @curl.thread_local_handle
+    multi = Curl::Multi.new
+    curl_easy.stubs(:multi).returns(multi)
+    multi.expects(:close).once
+
+    @curl.discard_handle
+  end
+
+  test 'prepare_handle keeps the implicit multi across reset' do
+    curl_easy = @curl.thread_local_handle
+    multi = Curl::Multi.new
+    curl_easy.multi = multi
+
+    prepared = @curl.send(:prepare_handle, URI('http://localhost:5984/test/doc'))
+
+    assert_same curl_easy, prepared
+    assert_same multi, prepared.multi
+  end
+
+  test 'fibers on the same thread share the thread handle' do
+    outer = @curl.thread_local_handle
+    inner = Fiber.new { @curl.thread_local_handle }.resume
+
+    assert_same outer, inner
+    assert_equal 1, Dolly::Curl::Connection.handle_count
+  end
+
+  test 'handles owned by dead threads are closed when a new handle is created' do
+    dead_handle = Thread.new { @curl.thread_local_handle }.value
+    multi = Curl::Multi.new
+    dead_handle.stubs(:multi).returns(multi)
+    dead_handle.expects(:close).once
+    multi.expects(:close).once
+
+    live_handle = @curl.thread_local_handle
+
+    refute_same dead_handle, live_handle
+    assert_equal 1, Dolly::Curl::Connection.handle_count
+  end
+
+  test 'close_all_handles empties the registry' do
+    @curl.thread_local_handle
+    Thread.new { @curl.thread_local_handle }.join
+
+    Dolly::Curl::Connection.close_all_handles
+
+    assert_equal 0, Dolly::Curl::Connection.handle_count
   end
 
   test 'retries once after a stale connection error on get' do
@@ -144,7 +187,7 @@ class Dolly::Curl::ConnectionTest < Test::Unit::TestCase
     curl_easy.stubs(:close).raises(StandardError, 'broken handle')
 
     assert_nil @curl.discard_handle
-    assert_nil Thread.current[Dolly::Curl::Connection::THREAD_STORE_KEY][Dolly::Curl::Connection]
+    assert_equal 0, Dolly::Curl::Connection.handle_count
   end
 
   test 'shared curl connection instances reuse one handle per thread' do
@@ -445,11 +488,6 @@ class Dolly::Curl::ConnectionTest < Test::Unit::TestCase
   end
 
   def clear_thread_local_curl!
-    store = Thread.current[Dolly::Curl::Connection::THREAD_STORE_KEY]
-    return unless store
-
-    store.each_value { |handle| handle.close rescue nil }
-    store.clear
-    Thread.current[Dolly::Curl::Connection::THREAD_STORE_KEY] = nil
+    Dolly::Curl::Connection.close_all_handles
   end
 end
