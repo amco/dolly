@@ -34,8 +34,9 @@ module Dolly
           @pool || @pool_mutex.synchronize { @pool ||= build_default_pool }
         end
 
-        # Replaces the shared pool. Idle handles of the old pool are closed;
-        # handles in use are closed when their request finishes.
+        # Replaces the shared pool. The old pool is retired: its idle handles
+        # are closed now, and handles in use are closed when checked back in
+        # (or handed to threads already waiting on it).
         def configure_pool(size: HandlePool::DEFAULT_SIZE, timeout: HandlePool::DEFAULT_TIMEOUT)
           new_pool = HandlePool.new(size: size, timeout: timeout)
           old_pool = @pool_mutex.synchronize do
@@ -43,7 +44,7 @@ module Dolly
             @pool = new_pool
             previous
           end
-          old_pool&.close_idle
+          old_pool&.retire!
           new_pool
         end
 
@@ -54,10 +55,11 @@ module Dolly
         private
 
         def build_default_pool
-          HandlePool.new(
-            size: ENV.fetch('DOLLY_POOL_SIZE', HandlePool::DEFAULT_SIZE),
-            timeout: ENV.fetch('DOLLY_POOL_TIMEOUT', HandlePool::DEFAULT_TIMEOUT)
-          )
+          size = ENV.fetch('DOLLY_POOL_SIZE', HandlePool::DEFAULT_SIZE)
+          timeout = ENV.fetch('DOLLY_POOL_TIMEOUT', HandlePool::DEFAULT_TIMEOUT)
+          HandlePool.new(size: size, timeout: timeout)
+        rescue ArgumentError, TypeError => e
+          raise ArgumentError, "invalid DOLLY_POOL_SIZE/DOLLY_POOL_TIMEOUT: #{e.message}"
         end
       end
 
@@ -70,13 +72,14 @@ module Dolly
         @pool = pool
       end
 
-      def request(method, uri, data = nil, retries = 0, &block)
-        perform(method, uri, data, &block)
+      # +fresh+ forces a new connection; used when retrying after a dropped one.
+      def request(method, uri, data = nil, retries = 0, fresh: false, &block)
+        perform(method, uri, data, fresh: fresh, &block)
       rescue *StaleConnection::ERRORS => error
         if safe_to_retry?(method, uri)
           raise error if retries >= MAX_STALE_RETRIES
 
-          return request(method, uri, data, retries + 1, &block)
+          return request(method, uri, data, retries + 1, fresh: true, &block)
         end
 
         reconciler.reconcile(method, uri, data, error, &block)
@@ -85,10 +88,11 @@ module Dolly
       # Runs one HTTP exchange on a pooled handle and returns a Response.
       # The handle is reused only if the exchange completed; on any error
       # (including Thread#kill) it is closed so a broken connection never
-      # goes back to the pool.
-      def perform(method, uri, data = nil, &block)
+      # goes back to the pool. +fresh: true+ skips idle handles, so a retry
+      # after a dropped connection never lands on another stale one.
+      def perform(method, uri, data = nil, fresh: false, &block)
         current_pool = pool
-        handle = current_pool.checkout
+        handle = current_pool.checkout(fresh: fresh)
         completed = false
 
         begin

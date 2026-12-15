@@ -207,6 +207,61 @@ class Dolly::Curl::HandlePoolTest < Test::Unit::TestCase
     held&.each { |h| @pool.checkin(h) }
   end
 
+  test 'checkout fresh replaces an idle handle with a new one' do
+    idle = @pool.checkout
+    @pool.checkin(idle)
+    idle.expects(:close).once
+
+    fresh = @pool.checkout(fresh: true)
+
+    refute_same idle, fresh
+    assert_equal({ size: 2, created: 1, idle: 0, in_use: 1, waiting: 0 }, @pool.stats)
+  ensure
+    @pool.checkin(fresh) if fresh
+  end
+
+  test 'close_idle and stats never touch handles inherited across fork' do
+    inherited = @pool.checkout
+    @pool.checkin(inherited)
+    inherited.expects(:close).never
+    child_pid = Process.pid + 1
+    Process.stubs(:pid).returns(child_pid)
+
+    @pool.close_idle
+
+    assert_equal({ size: 2, created: 0, idle: 0, in_use: 0, waiting: 0 }, @pool.stats)
+  ensure
+    Process.unstub(:pid)
+  end
+
+  test 'retire! closes idle handles and closes handles checked in later' do
+    idle = @pool.checkout
+    busy = @pool.checkout
+    @pool.checkin(idle)
+    idle.expects(:close).once
+    busy.expects(:close).once
+
+    @pool.retire!
+    @pool.checkin(busy)
+
+    assert @pool.retired?
+    assert_equal({ size: 2, created: 0, idle: 0, in_use: 0, waiting: 0 }, @pool.stats)
+  end
+
+  test 'a retired pool still serves threads already waiting on it' do
+    pool = Dolly::Curl::HandlePool.new(size: 1, timeout: 2)
+    held = pool.checkout
+    waiter = Thread.new { pool.checkout }
+    wait_until { pool.stats[:waiting] == 1 }
+
+    pool.retire!
+    pool.checkin(held)
+
+    assert_same held, waiter.value
+  ensure
+    pool&.checkin(held) if held
+  end
+
   test 'rejects a non-positive size' do
     assert_raises(ArgumentError) { Dolly::Curl::HandlePool.new(size: 0) }
   end

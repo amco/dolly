@@ -4,6 +4,11 @@ CouchDB adapter for Ruby. The thing you move your couch with...
 
 ![example workflow](https://github.com/amco/dolly/actions/workflows/ruby.yml/badge.svg)
 
+## Requirements
+
+- Ruby **3.2** or later (CI runs on 3.2 and 3.3)
+- libcurl with development headers (e.g. `libcurl4-openssl-dev` on Ubuntu), needed to build [Curb](https://github.com/taf2/curb)
+
 ## Installation
 
 Add this line to your application's Gemfile:
@@ -57,16 +62,20 @@ Configure the pool with environment variables:
 | `DOLLY_POOL_SIZE` | `10` | Maximum `Curl::Easy` handles (and CouchDB sockets) per process |
 | `DOLLY_POOL_TIMEOUT` | `5` | Seconds to wait for a free handle before raising `Dolly::PoolTimeoutError` |
 
+The pool is built lazily, so an invalid value (non-numeric, or a size of `0`) raises `ArgumentError` on the first CouchDB request, not at boot. Call `Dolly::Curl::Connection.pool` in an initializer to fail fast.
+
+Waiting threads are served first-come, first-served. `configure_pool` retires the previous pool: its idle handles are closed immediately and in-use handles when their request finishes.
+
 or in code, e.g. in an initializer:
 
 ```ruby
 Dolly::Curl::Connection.configure_pool(size: 20, timeout: 2)
-Dolly::Curl::Connection.pool_stats # => { size: 20, created: 3, idle: 3, in_use: 0 }
+Dolly::Curl::Connection.pool_stats # => { size: 20, created: 3, idle: 3, in_use: 0, waiting: 0 }
 ```
 
 ### Stale keep-alive handling
 
-If CouchDB closes an idle keep-alive socket, Curb may raise a transport error (`GotNothingError`, `RecvError`, `SendError`, `PartialFileError`). Dolly always closes the dead handle, then:
+If CouchDB closes an idle keep-alive socket, Curb may raise a transport error (`GotNothingError`, `RecvError`, `SendError`, `PartialFileError`). Dolly always closes the dead handle and retries (or reconciles) on a **new** connection rather than another idle one, which may be dead too, then:
 
 | Request | Behavior |
 |---------|----------|

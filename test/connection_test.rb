@@ -66,7 +66,7 @@ class ConnectionTest < Test::Unit::TestCase
     stub_request(:get, %r{http://localhost:5984/test/_uuids})
       .to_return(status: 200, body: '{"uuids":["abc"]}', headers: { 'Content-Type' => 'application/json' })
     pool = Dolly::Curl::HandlePool.new(size: 2, timeout: 1)
-    @connection.send(:curl_connection).instance_variable_set(:@pool, pool)
+    @connection.send(:curl_connection).stubs(:pool).returns(pool)
 
     2.times { @connection.tools('_uuids') }
 

@@ -41,22 +41,53 @@ module Dolly
         reset_state
       end
 
-      def checkout
+      # Takes a handle, waiting in line if the pool is exhausted.
+      #
+      # With +fresh: true+ the caller always gets a newly created handle (and
+      # so a new connection): a reused handle it is given is closed and its
+      # slot used to create one. Use it to retry after a dropped connection,
+      # when other idle handles may be dead too.
+      def checkout(fresh: false)
         handle = @mutex.synchronize do
           reset_state if forked?
           take_without_waiting || wait_for_turn
         end
 
-        handle == :create ? new_handle : handle
+        return new_handle if handle == :create
+        return handle unless fresh
+
+        self.class.close_handle(handle)
+        new_handle
       end
 
+      # Returns a healthy handle for reuse. On a retired pool the handle still
+      # goes to a thread already waiting here, otherwise it is closed.
       def checkin(handle)
-        @mutex.synchronize do
+        retired_handle = @mutex.synchronize do
+          # A handle checked out before a fork belongs to the parent's pool.
           return if forked?
 
-          hand_off_handle(handle)
+          if @retired && @waiters.empty?
+            @created -= 1
+            handle
+          else
+            hand_off_handle(handle)
+            nil
+          end
         end
+        self.class.close_handle(retired_handle) if retired_handle
         nil
+      end
+
+      # Stops reusing handles: idle ones are closed now, checked-out ones when
+      # they are checked in. Used when Connection.configure_pool replaces it.
+      def retire!
+        @mutex.synchronize { @retired = true }
+        close_idle
+      end
+
+      def retired?
+        @mutex.synchronize { @retired }
       end
 
       def discard(handle)
@@ -72,6 +103,12 @@ module Dolly
 
       def close_idle
         handles = @mutex.synchronize do
+          if forked?
+            # Never close handles inherited from the parent process.
+            reset_state
+            next []
+          end
+
           idle = @idle
           @idle = []
           @created -= idle.size
@@ -83,6 +120,7 @@ module Dolly
 
       def stats
         @mutex.synchronize do
+          reset_state if forked?
           {
             size: size,
             created: @created,
@@ -195,6 +233,7 @@ module Dolly
         @idle = []
         @waiters = []
         @created = 0
+        @retired ||= false
       end
 
       def monotonic_now

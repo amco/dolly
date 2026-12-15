@@ -151,6 +151,56 @@ class Dolly::Curl::ConnectionTest < Test::Unit::TestCase
     assert_equal 1, @pool.stats[:created]
   end
 
+  test 'stale connection retry skips idle handles that may also be dead' do
+    stub_request(:get, DOC_URI.to_s).to_return(status: 200, body: '{"ok":true}')
+    pool = Dolly::Curl::HandlePool.new(size: 3, timeout: 1)
+    curl = Dolly::Curl::Connection.new(db_name: 'test', reader: @reader, pool: pool)
+    idle = 3.times.map { pool.checkout }
+    idle.each { |h| pool.checkin(h) }
+    handles = []
+    curl.stubs(:dispatch_http).with do |handle, *_|
+      handles << handle
+      raise Curl::Err::GotNothingError if handles.size == 1
+
+      true
+    end
+
+    curl.request(:get, DOC_URI, {})
+
+    assert_equal 2, handles.size
+    assert_includes idle, handles[0]
+    refute_includes idle, handles[1]
+    # The failed handle was discarded; the retry's new handle took the slot of
+    # the idle one it replaced and went back to the pool.
+    assert_equal({ size: 3, created: 2, idle: 2, in_use: 0, waiting: 0 }, pool.stats)
+  ensure
+    pool&.close_idle
+  end
+
+  test 'configure_pool retires the previous pool' do
+    old_pool = Dolly::Curl::Connection.pool
+    new_pool = Dolly::Curl::Connection.configure_pool(size: 3, timeout: 1)
+
+    assert old_pool.retired?
+    refute new_pool.retired?
+    assert_same new_pool, Dolly::Curl::Connection.pool
+  ensure
+    Dolly::Curl::Connection.instance_variable_set(:@pool, nil)
+    new_pool&.retire!
+  end
+
+  test 'an invalid DOLLY_POOL_SIZE raises a descriptive error' do
+    previous = Dolly::Curl::Connection.instance_variable_get(:@pool)
+    Dolly::Curl::Connection.instance_variable_set(:@pool, nil)
+    ENV['DOLLY_POOL_SIZE'] = 'lots'
+
+    error = assert_raises(ArgumentError) { Dolly::Curl::Connection.pool }
+    assert_match(/DOLLY_POOL_SIZE/, error.message)
+  ensure
+    ENV.delete('DOLLY_POOL_SIZE')
+    Dolly::Curl::Connection.instance_variable_set(:@pool, previous)
+  end
+
   test 'perform raises for unsupported http methods' do
     error = assert_raises(ArgumentError) do
       @curl.send(:perform, :patch, URI('http://localhost:5984/test/doc'), {})
@@ -247,6 +297,23 @@ class Dolly::Curl::ConnectionTest < Test::Unit::TestCase
 
     assert_equal response, result
     assert_equal 2, put_calls
+  end
+
+  test 'reconciled write retries run on a fresh connection' do
+    put_uri = URI('http://localhost:5984/test/doc%2F1')
+    payload = { _id: 'doc/1', foo: 'bar' }
+    response = build_curl_response(status: 201, body: '{"ok":true,"id":"doc/1","rev":"1-abc"}')
+    fresh_flags = []
+
+    @curl.stubs(:perform).with do |_method, _uri, _data, opts = {}|
+      fresh_flags << opts.fetch(:fresh, false)
+      true
+    end.raises(Curl::Err::GotNothingError).then.returns(response)
+    @reader.stubs(:fetch_document).returns(nil)
+
+    @curl.request(:put, put_uri, payload)
+
+    assert_equal [false, true], fresh_flags
   end
 
   test 'put retries once when source revision is unchanged' do
