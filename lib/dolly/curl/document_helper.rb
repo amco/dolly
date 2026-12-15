@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
-require 'cgi'
+require 'uri'
+require 'dolly/cgi_escape'
 require 'oj'
 
 module Dolly
@@ -29,7 +30,7 @@ module Dolly
       def rev_from_uri(uri)
         return nil unless uri.query
 
-        CGI.parse(uri.query)['rev']&.first
+        URI.decode_www_form(uri.query).assoc('rev')&.last
       end
 
       def normalize(data)

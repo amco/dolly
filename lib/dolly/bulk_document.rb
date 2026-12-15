@@ -1,3 +1,5 @@
+require 'forwardable'
+
 module Dolly
   class BulkDocument
     extend Forwardable

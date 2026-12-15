@@ -1,6 +1,6 @@
 # frozen_string_literal: true
 
-require 'cgi'
+require 'dolly/cgi_escape'
 require 'net/http'
 require 'dolly/request_header'
 require 'dolly/exceptions'

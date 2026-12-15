@@ -1,4 +1,4 @@
-require 'base64'
+require 'dolly/cgi_escape'
 
 module Dolly
   module Attachment
@@ -17,7 +17,7 @@ module Dolly
 
     def attach_inline_file file_name, mime_type, body
       attachment_data = { file_name.to_s => { 'content_type' => mime_type,
-                                              'data'         => Base64.encode64(body)} }
+                                              'data'         => [body].pack('m')} }
       doc['_attachments'] ||= {}
       doc['_attachments'].merge! attachment_data
     end

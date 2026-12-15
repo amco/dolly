@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
 require 'curb'
-require 'cgi'
+require 'dolly/cgi_escape'
 require 'dolly/curl/stale_connection'
 require 'dolly/curl/handle_pool'
 require 'dolly/curl/response'
