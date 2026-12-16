@@ -43,7 +43,7 @@ jobs:
     steps:
       - name: Verify matrix status
         run: |
-          if [[ "${{ needs.build.result }}" != "success" ]]; then
-            echo "Matrix job failed or was cancelled (status: ${{ needs.build.result }})"
+          if [[ "${{ needs.test.result }}" != "success" ]]; then
+            echo "Matrix job failed or was cancelled (status: ${{ needs.test.result }})"
             exit 1
           fi
