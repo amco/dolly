@@ -11,9 +11,9 @@ name: Ruby
 
 on:
   push:
-    branches: [ '3.**' ]
+    branches: [ main ]
   pull_request:
-    branches: [ '3.**' ]
+    branches: [ main ]
 
 jobs:
   test:
