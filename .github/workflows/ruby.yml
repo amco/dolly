@@ -36,3 +36,14 @@ jobs:
         run: bundle install
       - name: Run tests
         run: bundle exec rake
+  ruby:
+    runs-on: ubuntu-latest
+    needs: [ test ]
+    if: always()
+    steps:
+      - name: Verify matrix status
+        run: |
+          if [[ "${{ needs.build.result }}" != "success" ]]; then
+            echo "Matrix job failed or was cancelled (status: ${{ needs.build.result }})"
+            exit 1
+          fi
