@@ -1,84 +1,117 @@
 # frozen_string_literal: true
 
 require 'curb'
-require 'cgi'
+require 'dolly/cgi_escape'
 require 'dolly/curl/stale_connection'
+require 'dolly/curl/handle_pool'
+require 'dolly/curl/response'
 require 'dolly/curl/write_reconciler'
 
 module Dolly
   module Curl
-    # Thread-local Curb transport with stale-connection handling.
+    # Pooled Curb transport with stale-connection handling.
     #
-    # Reuses one ::Curl::Easy handle per thread, retries safe reads once, and
-    # delegates ambiguous writes to WriteReconciler.
+    # Each request checks a ::Curl::Easy handle out of a bounded, process-wide
+    # HandlePool for a single HTTP exchange, snapshots the result into a
+    # Response, and checks the handle back in. Handles that fail are closed
+    # instead of being returned. Safe reads are retried once and ambiguous
+    # writes are delegated to WriteReconciler.
     #
-    # Assumes one in-flight request per thread (not safe under fiber-based servers).
+    # Pool size and wait timeout come from DOLLY_POOL_SIZE / DOLLY_POOL_TIMEOUT,
+    # or from Dolly::Curl::Connection.configure_pool(size:, timeout:).
     #
     # +reader+ must respond to:
     # - fetch_document(doc_id) -> Hash or nil
     # - fetch_documents_by_ids(ids) -> Hash keyed by id
     class Connection
       MAX_STALE_RETRIES = 1
-      THREAD_STORE_KEY = :dolly_curl_easy
       READ_ONLY_POST_SUFFIXES = %w[/_find /_all_docs].freeze
+
+      @pool_mutex = Mutex.new
+
+      class << self
+        def pool
+          @pool || @pool_mutex.synchronize { @pool ||= build_default_pool }
+        end
+
+        # Replaces the shared pool. The old pool is retired: its idle handles
+        # are closed now, and handles in use are closed when checked back in
+        # (or handed to threads already waiting on it).
+        def configure_pool(size: HandlePool::DEFAULT_SIZE, timeout: HandlePool::DEFAULT_TIMEOUT)
+          new_pool = HandlePool.new(size: size, timeout: timeout)
+          old_pool = @pool_mutex.synchronize do
+            previous = @pool
+            @pool = new_pool
+            previous
+          end
+          old_pool&.retire!
+          new_pool
+        end
+
+        def pool_stats
+          pool.stats
+        end
+
+        private
+
+        def build_default_pool
+          size = ENV.fetch('DOLLY_POOL_SIZE', HandlePool::DEFAULT_SIZE)
+          timeout = ENV.fetch('DOLLY_POOL_TIMEOUT', HandlePool::DEFAULT_TIMEOUT)
+          HandlePool.new(size: size, timeout: timeout)
+        rescue ArgumentError, TypeError => e
+          raise ArgumentError, "invalid DOLLY_POOL_SIZE/DOLLY_POOL_TIMEOUT: #{e.message}"
+        end
+      end
 
       attr_reader :db_name, :reader
 
-      def initialize(db_name:, reader:, reconciler: nil)
+      def initialize(db_name:, reader:, reconciler: nil, pool: nil)
         @db_name = db_name
         @reader = reader
         @reconciler = reconciler
+        @pool = pool
       end
 
-      def request(method, uri, data = nil, retries = 0, &block)
-        perform(method, uri, data, &block)
+      # +fresh+ forces a new connection; used when retrying after a dropped one.
+      def request(method, uri, data = nil, retries = 0, fresh: false, &block)
+        perform(method, uri, data, fresh: fresh, &block)
       rescue *StaleConnection::ERRORS => error
-        discard_handle
-
         if safe_to_retry?(method, uri)
           raise error if retries >= MAX_STALE_RETRIES
 
-          return request(method, uri, data, retries + 1, &block)
+          return request(method, uri, data, retries + 1, fresh: true, &block)
         end
 
         reconciler.reconcile(method, uri, data, error, &block)
       end
 
-      def perform(method, uri, data = nil, &block)
-        handle = prepare_handle(uri, &block)
-        dispatch_http(handle, method, data)
-        handle
-      end
-
-      def discard_handle
-        store = Thread.current[THREAD_STORE_KEY]
-        return unless store
-
-        handle = store.delete(self.class)
-        handle&.close
-      rescue StandardError
-        nil
-      end
-
-      def thread_local_handle
-        store = Thread.current[THREAD_STORE_KEY] ||= {}
-        handle = store[self.class]
-        return handle unless handle.nil? || mocked_curl_class?(handle)
+      # Runs one HTTP exchange on a pooled handle and returns a Response.
+      # The handle is reused only if the exchange completed; on any error
+      # (including Thread#kill) it is closed so a broken connection never
+      # goes back to the pool. +fresh: true+ skips idle handles, so a retry
+      # after a dropped connection never lands on another stale one.
+      def perform(method, uri, data = nil, fresh: false, &block)
+        current_pool = pool
+        handle = current_pool.checkout(fresh: fresh)
+        completed = false
 
         begin
-          handle&.close
-        rescue StandardError
-          nil
+          prepare_handle(handle, uri, &block)
+          dispatch_http(handle, method, data)
+          response = Response.from(handle)
+          completed = true
+        ensure
+          completed ? current_pool.checkin(handle) : current_pool.discard(handle)
         end
 
-        store[self.class] = ::Curl::Easy.new
+        response
+      end
+
+      def pool
+        @pool || Connection.pool
       end
 
       private
-
-      def mocked_curl_class?(handle)
-        !handle.instance_of?(::Curl::Easy)
-      end
 
       def reconciler
         @reconciler ||= WriteReconciler.new(
@@ -88,9 +121,10 @@ module Dolly
         )
       end
 
-      def prepare_handle(uri)
-        handle = thread_local_handle
+      def prepare_handle(handle, uri)
+        multi = handle.multi
         handle.reset
+        handle.multi = multi if multi
         handle.url = uri.to_s
         handle.headers['Content-Type'] = 'application/json'
         handle.headers['Accept'] = 'application/json'

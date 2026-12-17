@@ -4,12 +4,7 @@ require 'test_helper'
 
 class ConnectionTest < Test::Unit::TestCase
   setup do
-    clear_thread_local_curl!
     @connection = Dolly::Connection.new
-  end
-
-  teardown do
-    clear_thread_local_curl!
   end
 
   test 'response_format raises ResourceNotFound for 404 responses' do
@@ -67,16 +62,17 @@ class ConnectionTest < Test::Unit::TestCase
     assert_equal({ ok: true }, result)
   end
 
-  test 'request path reuses thread local curl between calls' do
+  test 'request path reuses a pooled curl handle between calls' do
     stub_request(:get, %r{http://localhost:5984/test/_uuids})
       .to_return(status: 200, body: '{"uuids":["abc"]}', headers: { 'Content-Type' => 'application/json' })
+    pool = Dolly::Curl::HandlePool.new(size: 2, timeout: 1)
+    @connection.send(:curl_connection).stubs(:pool).returns(pool)
 
-    @connection.tools('_uuids')
-    first_handle = @connection.send(:curl_connection).thread_local_handle
-    @connection.tools('_uuids')
-    second_handle = @connection.send(:curl_connection).thread_local_handle
+    2.times { @connection.tools('_uuids') }
 
-    assert_same first_handle, second_handle
+    assert_equal({ size: 2, created: 1, idle: 1, in_use: 0, waiting: 0 }, pool.stats)
+  ensure
+    pool&.close_idle
   end
 
   test 'request performs post against couchdb' do
@@ -132,14 +128,5 @@ class ConnectionTest < Test::Unit::TestCase
 
   def build_curl_response(status:, body:, headers: '')
     stub(status: status.to_s, body_str: body, header_str: headers)
-  end
-
-  def clear_thread_local_curl!
-    store = Thread.current[Dolly::Curl::Connection::THREAD_STORE_KEY]
-    return unless store
-
-    store.each_value { |handle| handle.close rescue nil }
-    store.clear
-    Thread.current[Dolly::Curl::Connection::THREAD_STORE_KEY] = nil
   end
 end

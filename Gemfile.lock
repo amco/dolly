@@ -61,7 +61,7 @@ DEPENDENCIES
   rake (~> 13.0)
   rexml
   test-unit-full
-  webmock
+  webmock (>= 3.0)
 
 BUNDLED WITH
    2.3.22

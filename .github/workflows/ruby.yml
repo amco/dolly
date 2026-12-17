@@ -11,9 +11,9 @@ name: Ruby
 
 on:
   push:
-    branches: [ 3.** ]
+    branches: [ main ]
   pull_request:
-    branches: [ 3.** ]
+    branches: [ main ]
 
 jobs:
   test:
@@ -22,17 +22,28 @@ jobs:
 
     strategy:
       matrix:
-        ruby-version: ['3.1', '3.0', '2.7']
+        ruby-version: ['3.3', '3.2']
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v4
       - name: Install system dependencies
         run: |
-          sudo apt-get install libcurl4-openssl-dev
+          sudo apt-get update && sudo apt-get install libcurl4-openssl-dev
       - name: Set up Ruby
-        uses: ruby/setup-ruby@ec02537da5712d66d4d50a0f33b7eb52773b5ed1
+        uses: ruby/setup-ruby@v1
         with:
           ruby-version: ${{ matrix.ruby-version }}
       - name: Install dependencies
         run: bundle install
       - name: Run tests
         run: bundle exec rake
+  ruby:
+    runs-on: ubuntu-latest
+    needs: [ test ]
+    if: always()
+    steps:
+      - name: Verify matrix status
+        run: |
+          if [[ "${{ needs.test.result }}" != "success" ]]; then
+            echo "Matrix job failed or was cancelled (status: ${{ needs.test.result }})"
+            exit 1
+          fi

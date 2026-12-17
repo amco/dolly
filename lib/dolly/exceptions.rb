@@ -47,6 +47,20 @@ module Dolly
     end
   end
 
+  class PoolTimeoutError < RuntimeError
+    attr_reader :size, :timeout
+
+    def initialize(size, timeout)
+      @size = size
+      @timeout = timeout
+      super()
+    end
+
+    def to_s
+      "Timed out after #{timeout}s waiting for a CouchDB connection (pool size: #{size})."
+    end
+  end
+
   class AmbiguousWriteError < RuntimeError
     attr_reader :method, :uri, :cause
 

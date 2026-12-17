@@ -568,7 +568,7 @@ class DocumentTest < Test::Unit::TestCase
     assert data = File.open("#{FileUtils.pwd}/test/support/test.txt").read
     assert doc.attach_file! 'test.txt', 'text/plain', data, inline: true
     assert_equal doc.send(:doc)['_attachments']['test.txt']&.empty?, false
-    assert_equal Base64.encode64(data), doc.send(:doc)['_attachments']['test.txt']['data']
+    assert_equal [data].pack('m'), doc.send(:doc)['_attachments']['test.txt']['data']
   end
 
   test "new object from inhereted document" do

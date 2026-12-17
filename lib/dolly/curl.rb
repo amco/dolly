@@ -2,6 +2,8 @@
 
 require 'dolly/curl/stale_connection'
 require 'dolly/curl/response_formatter'
+require 'dolly/curl/response'
+require 'dolly/curl/handle_pool'
 require 'dolly/curl/document_helper'
 require 'dolly/curl/reader'
 require 'dolly/curl/write_reconciler'

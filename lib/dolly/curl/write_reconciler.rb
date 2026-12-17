@@ -8,7 +8,7 @@ require 'dolly/curl/stale_connection'
 module Dolly
   module Curl
     # Reconciles ambiguous CouchDB writes after stale keep-alive failures.
-    # Depends on a transport that responds to +perform+ and +discard_handle+.
+    # Depends on a transport that responds to +perform+.
     class WriteReconciler
       include ResponseFormatter
 
@@ -41,7 +41,6 @@ module Dolly
         doc_id, intended = put_target(uri, data, error)
         resolve_put(uri, data, doc_id, intended, error, &block)
       rescue *StaleConnection::ERRORS => retry_error
-        transport.discard_handle
         raise_ambiguous(:put, uri, retry_error)
       end
 
@@ -58,7 +57,7 @@ module Dolly
       def resolve_put(uri, data, doc_id, intended, error, &block)
         stored = reader.fetch_document(doc_id)
         return put_success(stored) if put_already_applied?(stored, intended)
-        return transport.perform(:put, uri, data, &block) if put_retryable?(stored, intended)
+        return transport.perform(:put, uri, data, fresh: true, &block) if put_retryable?(stored, intended)
 
         raise_ambiguous(:put, uri, error)
       end
@@ -91,7 +90,6 @@ module Dolly
 
         resolve_delete(uri, data, doc_id, expected_rev, error, &block)
       rescue *StaleConnection::ERRORS => retry_error
-        transport.discard_handle
         raise_ambiguous(:delete, uri, retry_error)
       end
 
@@ -99,7 +97,7 @@ module Dolly
         stored = reader.fetch_document(doc_id)
         return { ok: true, id: doc_id } if stored.nil?
         return { ok: true, id: doc_id } if documents.deleted?(stored)
-        return transport.perform(:delete, uri, data, &block) if documents.value(stored, :_rev) == expected_rev
+        return transport.perform(:delete, uri, data, fresh: true, &block) if documents.value(stored, :_rev) == expected_rev
 
         raise_ambiguous(:delete, uri, error)
       end
@@ -113,7 +111,6 @@ module Dolly
 
         classify_and_retry_bulk(uri, docs, ids, error, &block)
       rescue *StaleConnection::ERRORS => retry_error
-        transport.discard_handle
         raise_ambiguous(:post, uri, retry_error)
       end
 
@@ -140,7 +137,7 @@ module Dolly
       end
 
       def retry_pending_bulk(uri, pending, &block)
-        retry_response = transport.perform(:post, uri, { docs: pending }, &block)
+        retry_response = transport.perform(:post, uri, { docs: pending }, fresh: true, &block)
         retry_results = response_format(retry_response, :post)
         retry_results = [retry_results] unless retry_results.is_a?(Array)
         retry_results

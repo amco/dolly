@@ -1,3 +1,4 @@
+require 'date'
 require 'refinements/string_refinements'
 
 module Dolly
